@@ -1,0 +1,76 @@
+{
+  "name": "@paymos/hapi",
+  "version": "1.0.0",
+  "description": "Official hapi v21 plugin for Paymos custodial crypto payment processing — canonical HMAC-SHA256 API client, isolated payout client, and raw-body webhook route with replay protection and deduplication for USDT, USDC, USD1, DAI, and gold-backed XAUT across 13 mainnet networks.",
+  "keywords": [
+    "hapi",
+    "hapi-plugin",
+    "@hapi/hapi",
+    "paymos",
+    "crypto",
+    "payments",
+    "stablecoins",
+    "usdt",
+    "usdc",
+    "usd1",
+    "dai",
+    "xaut",
+    "webhooks",
+    "hmac"
+  ],
+  "homepage": "https://paymos.io/docs/server-sdks",
+  "bugs": {
+    "url": "https://github.com/Paymos-labs/hapi-paymos/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Paymos-labs/hapi-paymos.git"
+  },
+  "license": "MIT",
+  "author": "Paymos Labs <support@paymos.io>",
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepack": "npm run typecheck && npm run build && npm test"
+  },
+  "peerDependencies": {
+    "@hapi/hapi": "^21.0.0"
+  },
+  "devDependencies": {
+    "@hapi/hapi": "^21.4.0",
+    "@types/node": "^22.10.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
