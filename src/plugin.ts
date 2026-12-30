@@ -44,12 +44,132 @@ const INVALID_ROUTE_PATH_RE = /[?#\s\u0000-\u001f\u007f]/;
 const HTTP_TITLES = {
   400: 'Bad Request',
   401: 'Unauthorized',
+  403: 'Forbidden',
   409: 'Conflict',
   413: 'Payload Too Large',
   500: 'Internal Server Error',
 } as const;
 
 type ProblemStatus = keyof typeof HTTP_TITLES;
+type PaymosEnvironment = 'live' | 'test';
+
+function classifyCredentialEnvironment(value: unknown): PaymosEnvironment | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (/^(?:pk|rk|sk|whsec)_live_/i.test(trimmed)) {
+    return 'live';
+  }
+  if (/^(?:pk|rk|sk|whsec)_test_/i.test(trimmed)) {
+    return 'test';
+  }
+  return null;
+}
+
+function parseExplicitEnvironment(
+  rawValue: unknown,
+): { present: boolean; value: PaymosEnvironment | null } {
+  if (rawValue === undefined || rawValue === null) {
+    return { present: false, value: null };
+  }
+  if (typeof rawValue !== 'string') {
+    return { present: true, value: null };
+  }
+  const normalized = rawValue.trim().toLowerCase();
+  if (normalized === '') {
+    return { present: false, value: null };
+  }
+  if (normalized === 'live' || normalized === 'production' || normalized === 'prod') {
+    return { present: true, value: 'live' };
+  }
+  if (normalized === 'test' || normalized === 'sandbox') {
+    return { present: true, value: 'test' };
+  }
+  return { present: true, value: null };
+}
+
+function resolveConsistentEnvironment(
+  sources: {
+    environment?: unknown;
+    apiKey?: unknown;
+    apiSecret?: unknown;
+    payoutApiKey?: unknown;
+    payoutApiSecret?: unknown;
+    inheritedEnvironment?: PaymosEnvironment | null;
+    webhookSecret?: unknown;
+  },
+  contextLabel: string,
+): { configuredEnvironment: PaymosEnvironment | null; expectedEnvironment: PaymosEnvironment | null } {
+  const parsedEnv = parseExplicitEnvironment(sources.environment);
+  if (parsedEnv.present && parsedEnv.value === null) {
+    throw new PaymosConfigurationError(
+      `${contextLabel} environment must be "production"/"live" or "sandbox"/"test".`,
+    );
+  }
+
+  const configuredCandidates: PaymosEnvironment[] = [];
+  if (parsedEnv.value !== null) {
+    configuredCandidates.push(parsedEnv.value);
+  }
+  for (const credential of [
+    sources.apiKey,
+    sources.apiSecret,
+    sources.payoutApiKey,
+    sources.payoutApiSecret,
+  ]) {
+    const env = classifyCredentialEnvironment(credential);
+    if (env !== null) {
+      configuredCandidates.push(env);
+    }
+  }
+  if (sources.inheritedEnvironment) {
+    configuredCandidates.push(sources.inheritedEnvironment);
+  }
+
+  let configuredEnvironment: PaymosEnvironment | null = null;
+  for (const candidate of configuredCandidates) {
+    if (configuredEnvironment !== null && configuredEnvironment !== candidate) {
+      throw new PaymosConfigurationError(
+        `${contextLabel} credentials and environment settings belong to different Paymos environments (live vs test).`,
+      );
+    }
+    configuredEnvironment = candidate;
+  }
+
+  const secretEnv = classifyCredentialEnvironment(sources.webhookSecret);
+  if (
+    configuredEnvironment !== null &&
+    secretEnv !== null &&
+    configuredEnvironment !== secretEnv
+  ) {
+    throw new PaymosConfigurationError(
+      `${contextLabel} webhookSecret prefix (whsec_${secretEnv}_*) conflicts with the configured Paymos ${configuredEnvironment} environment.`,
+    );
+  }
+
+  return {
+    configuredEnvironment,
+    expectedEnvironment: configuredEnvironment ?? secretEnv,
+  };
+}
+
+function isEventEnvironmentValid(
+  event: PaymosWebhookEvent<unknown>,
+  expectedEnvironment: PaymosEnvironment,
+): boolean {
+  const eventData =
+    event.data !== null && typeof event.data === 'object' && !Array.isArray(event.data)
+      ? (event.data as Record<string, unknown>)
+      : null;
+  const expectedIsTest = expectedEnvironment === 'test';
+  return (
+    eventData !== null &&
+    Object.prototype.hasOwnProperty.call(eventData, 'is_test') &&
+    typeof eventData.is_test === 'boolean' &&
+    eventData.is_test === expectedIsTest
+  );
+}
 
 interface BoomLike {
   readonly isBoom: true;
@@ -185,11 +305,15 @@ function sendProblem(
 export interface VerifyPaymosWebhookOptions extends VerifyWebhookOptions {
   /** Override the webhook signing secret configured on the plugin instance. */
   secret?: string;
+  /** Optional explicit Paymos environment (`"production"`/`"live"` or `"sandbox"`/`"test"`). */
+  environment?: string;
 }
 
 export interface ConstructPaymosWebhookEventOptions extends ConstructWebhookEventOptions {
   /** Override the webhook signing secret configured on the plugin instance. */
   secret?: string;
+  /** Optional explicit Paymos environment (`"production"`/`"live"` or `"sandbox"`/`"test"`). */
+  environment?: string;
 }
 
 export type PaymosWebhookHandler<TData = Record<string, unknown>> = (
@@ -206,6 +330,10 @@ export interface PaymosWebhookRouteOptions<TData = Record<string, unknown>> {
    * If omitted and not inherited from plugin options, deliveries fail closed with HTTP `401 invalid_signature`.
    */
   webhookSecret?: string;
+  /** Optional Paymos API key (`pk_live_*`/`pk_test_*`/`rk_live_*`/`rk_test_*`) for webhook environment parity. */
+  apiKey?: string;
+  /** Optional explicit Paymos environment (`"production"`/`"live"` or `"sandbox"`/`"test"`). */
+  environment?: string;
   /** Replay window tolerance in seconds (`0..86400`). Defaults to `300`. */
   toleranceSeconds?: number;
   /** Maximum webhook payload size in bytes. Defaults to `1048576` (1 MiB). */
@@ -237,6 +365,8 @@ export interface PaymosHapiPluginOptions {
   payoutApiKey?: string;
   /** Optional isolated Paymos Payout API secret (`sk_test_*` / `sk_live_*`). Required when `payoutApiKey` is provided. */
   payoutApiSecret?: string;
+  /** Optional explicit Paymos environment (`"production"`/`"live"` or `"sandbox"`/`"test"`). */
+  environment?: string;
   /** Paymos API origin. Defaults to `"https://api.paymos.io"` for both Sandbox and Production. */
   baseUrl?: string;
   /** Per-attempt HTTP timeout across headers + body in milliseconds. Defaults to `30000`. */
@@ -370,6 +500,15 @@ export function createPaymosWebhookRoute<TData = Record<string, unknown>>(
 
   const webhookSecret = options.webhookSecret;
   const allowUnknownEventTypes = options.allowUnknownEventTypes === true;
+
+  const { expectedEnvironment } = resolveConsistentEnvironment(
+    {
+      environment: options.environment,
+      apiKey: options.apiKey,
+      webhookSecret,
+    },
+    'createPaymosWebhookRoute',
+  );
 
   return {
     method: 'POST',
@@ -541,6 +680,16 @@ export function createPaymosWebhookRoute<TData = Record<string, unknown>>(
         return sendProblem(h, 400, 'invalid_payload', 'Webhook payload is invalid.');
       }
 
+      // 5b. Enforce strict boolean data.is_test parity BEFORE dedup acquisition and handler dispatch.
+      if (expectedEnvironment !== null && !isEventEnvironmentValid(event, expectedEnvironment)) {
+        return sendProblem(
+          h,
+          403,
+          'environment_mismatch',
+          'Webhook event environment (data.is_test) does not match the configured Paymos environment.',
+        );
+      }
+
       // 6. Deduplicate with in-flight concurrency protection.
       if (dedupStore !== null) {
         let acquisition: 'acquired' | 'in_flight' | 'processed';
@@ -699,6 +848,18 @@ export const paymosHapiPlugin: Plugin<PaymosHapiPluginOptions> = {
       options.webhookMaxPayloadBytes ?? PAYMOS_DEFAULT_WEBHOOK_MAX_PAYLOAD_BYTES;
     assertValidMaxPayloadBytes(defaultMaxPayloadBytes, 'webhookMaxPayloadBytes');
 
+    const { configuredEnvironment: pluginConfiguredEnvironment } = resolveConsistentEnvironment(
+      {
+        environment: options.environment,
+        apiKey: options.apiKey,
+        apiSecret: options.apiSecret,
+        payoutApiKey: options.payoutApiKey,
+        payoutApiSecret: options.payoutApiSecret,
+        webhookSecret: options.webhookSecret,
+      },
+      '@paymos/hapi',
+    );
+
     const sharedClientConfig = {
       baseUrl: options.baseUrl,
       timeoutMs: options.timeoutMs,
@@ -740,6 +901,19 @@ export const paymosHapiPlugin: Plugin<PaymosHapiPluginOptions> = {
       const secret = hasExplicitSecret ? verifyOptions.secret : defaultWebhookSecret;
       const toleranceSeconds = verifyOptions.toleranceSeconds ?? defaultToleranceSeconds;
 
+      try {
+        resolveConsistentEnvironment(
+          {
+            environment: verifyOptions.environment,
+            inheritedEnvironment: pluginConfiguredEnvironment,
+            webhookSecret: secret,
+          },
+          'verifyWebhook',
+        );
+      } catch {
+        return false;
+      }
+
       return verifyWebhookSignature(rawBody, signatureHeader, secret, {
         toleranceSeconds,
         nowSeconds: verifyOptions.nowSeconds,
@@ -757,11 +931,30 @@ export const paymosHapiPlugin: Plugin<PaymosHapiPluginOptions> = {
       const secret = hasExplicitSecret ? constructOptions.secret : defaultWebhookSecret;
       const toleranceSeconds = constructOptions.toleranceSeconds ?? defaultToleranceSeconds;
 
-      return constructWebhookEvent<TData>(rawBody, signatureHeader, secret, {
+      const { expectedEnvironment } = resolveConsistentEnvironment(
+        {
+          environment: constructOptions.environment,
+          inheritedEnvironment: pluginConfiguredEnvironment,
+          webhookSecret: secret,
+        },
+        'constructWebhookEvent',
+      );
+
+      const event = constructWebhookEvent<TData>(rawBody, signatureHeader, secret, {
         toleranceSeconds,
         nowSeconds: constructOptions.nowSeconds,
         allowUnknownEventTypes: constructOptions.allowUnknownEventTypes,
       });
+
+      if (expectedEnvironment !== null && !isEventEnvironmentValid(event, expectedEnvironment)) {
+        const err = new PaymosConfigurationError(
+          'environment_mismatch: Webhook event environment (data.is_test) does not match the configured Paymos environment.',
+        );
+        Object.assign(err, { code: 'environment_mismatch', statusCode: 403 });
+        throw err;
+      }
+
+      return event;
     };
 
     let webhookRoutePath: string | undefined;
@@ -781,11 +974,26 @@ export const paymosHapiPlugin: Plugin<PaymosHapiPluginOptions> = {
         routeConfig,
         'webhookSecret',
       );
+      const routeWebhookSecret = hasExplicitRouteSecret
+        ? routeConfig.webhookSecret
+        : defaultWebhookSecret;
+
+      resolveConsistentEnvironment(
+        {
+          environment: routeConfig.environment,
+          apiKey: routeConfig.apiKey,
+          inheritedEnvironment: pluginConfiguredEnvironment,
+          webhookSecret: routeWebhookSecret,
+        },
+        'webhookRoute',
+      );
+
       const mergedRouteOptions: PaymosWebhookRouteOptions = {
         ...routeConfig,
-        webhookSecret: hasExplicitRouteSecret
-          ? routeConfig.webhookSecret
-          : defaultWebhookSecret,
+        webhookSecret: routeWebhookSecret,
+        environment:
+          routeConfig.environment ??
+          (pluginConfiguredEnvironment ?? undefined),
         toleranceSeconds: routeConfig.toleranceSeconds ?? defaultToleranceSeconds,
         maxPayloadBytes: routeConfig.maxPayloadBytes ?? defaultMaxPayloadBytes,
       };

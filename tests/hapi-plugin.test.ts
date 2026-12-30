@@ -1502,4 +1502,125 @@ describe('InMemoryDedupStore TTL and bounded O(1) capacity eviction behavior', (
     expect(store.inFlightCount).toBe(0);
     expect(store.tryAcquire('f1')).toBe('acquired');
   });
+
+  it('enforces whsec_live_/whsec_test_ parity and strict boolean data.is_test BEFORE dedup acquisition and onEvent (R10-A5-02)', async () => {
+    // 1. Static config mismatch rejects registration and standalone route creation
+    const mismatchServer1 = createHapiServer();
+    await expect(
+      mismatchServer1.register({
+        plugin: paymosHapiPlugin,
+        options: {
+          apiKey: 'pk_live_hapi_1',
+          apiSecret: 'sk_live_hapi_1',
+          webhookSecret: 'whsec_test_mismatch',
+        },
+      }),
+    ).rejects.toThrow(PaymosConfigurationError);
+
+    const mismatchServer2 = createHapiServer();
+    await expect(
+      mismatchServer2.register({
+        plugin: paymosHapiPlugin,
+        options: {
+          apiKey: 'pk_test_hapi_1',
+          apiSecret: 'sk_test_hapi_1',
+          webhookRoute: {
+            path: '/webhooks/paymos',
+            webhookSecret: 'whsec_live_mismatch',
+            onEvent: () => ({ ok: true }),
+          },
+        },
+      }),
+    ).rejects.toThrow(PaymosConfigurationError);
+
+    expect(() =>
+      createPaymosWebhookRoute({
+        path: '/webhooks/paymos',
+        apiKey: 'pk_live_hapi_2',
+        webhookSecret: 'whsec_test_mismatch',
+        onEvent: () => ({ ok: true }),
+      }),
+    ).toThrow(PaymosConfigurationError);
+
+    // 2. Runtime strict boolean data.is_test check runs strictly BEFORE dedupStore.tryAcquire and onEvent
+    const liveSecret = 'whsec_live_hapi_parity';
+    const dedupStore = new InMemoryDedupStore();
+    const onEvent = vi.fn(() => ({ ok: true }));
+    const server = createHapiServer();
+
+    await server.register({
+      plugin: paymosHapiPlugin,
+      options: {
+        apiKey: 'pk_live_hapi_parity',
+        apiSecret: 'sk_live_hapi_parity',
+        webhookSecret: liveSecret,
+        webhookRoute: {
+          path: '/webhooks/live',
+          dedupStore,
+          nowSeconds: () => FIXED_NOW,
+          onEvent,
+        },
+      },
+    });
+
+    // verifyWebhook fails closed when override secret prefix conflicts with pk_live_*
+    const sampleBody = makeEventBody({
+      event_id: 'evt_hapi_parity_1',
+      data: { invoice_id: 'inv_1', is_test: false },
+    });
+    expect(
+      server.paymos.verifyWebhook(
+        sampleBody,
+        signWebhook(sampleBody, 'whsec_test_conflict', FIXED_NOW),
+        { secret: 'whsec_test_conflict', nowSeconds: FIXED_NOW },
+      ),
+    ).toBe(false);
+
+    // Cross-env is_test: true, missing is_test, non-boolean is_test -> HTTP 403 environment_mismatch, ZERO dedup entries, ZERO onEvent calls
+    for (const [idx, badData] of [
+      { invoice_id: 'inv_1', is_test: true },
+      { invoice_id: 'inv_1' },
+      { invoice_id: 'inv_1', is_test: 'false' },
+      { invoice_id: 'inv_1', is_test: 0 },
+      { invoice_id: 'inv_1', is_test: null },
+    ].entries()) {
+      const badBody = makeEventBody({
+        event_id: `evt_hapi_bad_env_${idx}`,
+        data: badData,
+      });
+      const res = await server.inject({
+        method: 'POST',
+        url: '/webhooks/live',
+        headers: {
+          'content-type': 'application/json',
+          'x-webhook-signature': signWebhook(badBody, liveSecret, FIXED_NOW),
+        },
+        payload: badBody,
+      });
+      expectProblemResponse(res, {
+        status: 403,
+        title: 'Forbidden',
+        code: 'environment_mismatch',
+        detail:
+          'Webhook event environment (data.is_test) does not match the configured Paymos environment.',
+      });
+    }
+    expect(dedupStore.processedCount).toBe(0);
+    expect(dedupStore.inFlightCount).toBe(0);
+    expect(onEvent).not.toHaveBeenCalled();
+
+    // Valid live event with is_test: false succeeds and records dedup entry
+    const okRes = await server.inject({
+      method: 'POST',
+      url: '/webhooks/live',
+      headers: {
+        'content-type': 'application/json',
+        'x-webhook-signature': signWebhook(sampleBody, liveSecret, FIXED_NOW),
+      },
+      payload: sampleBody,
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(dedupStore.processedCount).toBe(1);
+    expect(onEvent).toHaveBeenCalledTimes(1);
+  });
 });
