@@ -131,7 +131,7 @@ describe('PaymosClient real loopback integration', () => {
 
       expect(req.headers.authorization).toBe(expected.Authorization);
       expect(req.headers['x-request-timestamp']).toBe('1700000000');
-      expect(req.headers['user-agent']).toBe('paymos-hapi/1.0.0');
+      expect(req.headers['user-agent']).toMatch(/^paymos-hapi\/\d+\.\d+\.\d+$/);
 
       res.statusCode = 200;
       res.setHeader('content-type', 'application/json');

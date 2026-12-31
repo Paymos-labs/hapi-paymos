@@ -1,6 +1,6 @@
 {
   "name": "@paymos/hapi",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Official hapi v21 plugin for Paymos custodial crypto payment processing — canonical HMAC-SHA256 API client, isolated payout client, and raw-body webhook route with replay protection and deduplication for USDT, USDC, USD1, DAI, and gold-backed XAUT across 13 mainnet networks.",
   "keywords": [
     "hapi",
